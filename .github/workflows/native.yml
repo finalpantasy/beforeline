@@ -81,9 +81,8 @@ jobs:
           export WINIT_UNIX_BACKEND=x11
           export XDG_RUNTIME_DIR="$(mktemp -d)"
           xvfb-run -a -s '-screen 0 1680x1050x24' python tests/capture_desktop.py 'proof/extracted/Beforeline/beforeline' 'proof/beforeline.png'
-      - name: Capture the macOS desktop when the runner has a graphics session
+      - name: Exercise the native macOS desktop
         if: runner.os == 'macOS'
-        continue-on-error: true
         env:
           WGPU_BACKEND: metal
         run: |

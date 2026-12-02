@@ -162,7 +162,7 @@ impl BeforelineApp {
         capture_outcome: Option<CaptureOutcome>,
         search_visible: bool,
     ) -> Self {
-        context.egui_ctx.set_style(style());
+        configure_theme(&context.egui_ctx);
         theme::install_fonts(&context.egui_ctx);
         let (workers_tx, workers_rx) = mpsc::channel();
         let mut app = Self {
@@ -888,8 +888,8 @@ impl BeforelineApp {
                                 .color(SOFT),
                         );
                     });
-                    ui.separator();
-                    if self.vault.is_some() {
+                    if self.vault.is_some() && ui.max_rect().width() >= 1190.0 {
+                        ui.separator();
                         ui.label(RichText::new(&self.root_name).size(14.0).color(PAPER));
                         ui.label(RichText::new("watched folder").size(10.5).color(SOFT));
                     }
@@ -950,9 +950,14 @@ impl BeforelineApp {
     }
 
     fn timeline_panel(&mut self, context: &egui::Context) {
+        let width = if context.screen_rect().width() < 1190.0 {
+            235.0
+        } else {
+            276.0
+        };
         egui::SidePanel::left("checkpoint_timeline")
             .resizable(true)
-            .default_width(276.0)
+            .default_width(width)
             .width_range(235.0..=350.0)
             .frame(
                 egui::Frame::new()
@@ -1114,9 +1119,14 @@ impl BeforelineApp {
     }
 
     fn inspector_panel(&mut self, context: &egui::Context) {
+        let width = if context.screen_rect().width() < 1190.0 {
+            290.0
+        } else {
+            340.0
+        };
         egui::SidePanel::right("change_inspector")
             .resizable(true)
-            .default_width(340.0)
+            .default_width(width)
             .width_range(285.0..=440.0)
             .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(14)))
             .show(context, |ui| {
@@ -1600,11 +1610,12 @@ impl BeforelineApp {
             .show(ui, |ui| {
                 let mut new_before = self.before_id.clone();
                 let mut new_after = self.after_id.clone();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("COMPARE").monospace().size(10.0).color(SOFT));
                     ui.add_space(5.0);
                     egui::ComboBox::from_id_salt("before_select")
                         .width((ui.available_width() * 0.37).clamp(130.0, 245.0))
+                        .truncate()
                         .selected_text(
                             self.snapshot_label(self.before_id.as_deref())
                                 .unwrap_or("Empty state"),
@@ -1622,6 +1633,7 @@ impl BeforelineApp {
                     ui.label(RichText::new("to").size(12.0).color(TEAL));
                     egui::ComboBox::from_id_salt("after_select")
                         .width((ui.available_width() * 0.37).clamp(130.0, 245.0))
+                        .truncate()
                         .selected_text(
                             self.snapshot_label(self.after_id.as_deref())
                                 .unwrap_or("Choose checkpoint"),
@@ -1660,7 +1672,7 @@ impl BeforelineApp {
 
     fn summary_strip(&self, ui: &mut egui::Ui) {
         let (added, removed, modified, moved) = self.change_counts();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             metric_card(ui, "ADDED", added, TEAL);
             metric_card(ui, "REMOVED", removed, ROSE);
             metric_card(ui, "MODIFIED", modified, GOLD);
@@ -1926,6 +1938,15 @@ impl BeforelineApp {
                 self.capture_stable_frames = 0;
             }
             if self.capture_stable_frames >= 8 {
+                let visuals = context.style();
+                if !visuals.visuals.dark_mode || visuals.visuals.override_text_color != Some(PAPER)
+                {
+                    self.finish_capture(
+                        Err("The native window picked up the wrong color palette.".into()),
+                        context,
+                    );
+                    return;
+                }
                 self.capture_requested = true;
                 context.send_viewport_cmd(egui::ViewportCommand::Screenshot(
                     egui::UserData::default(),
@@ -2005,6 +2026,28 @@ fn preview_line_text(line: &str) -> std::borrow::Cow<'_, str> {
     } else {
         format!("{line} [no newline]").into()
     }
+}
+
+fn configure_theme(context: &egui::Context) {
+    context.set_style_of(egui::Theme::Dark, style());
+    context.set_theme(egui::Theme::Dark);
+}
+
+#[cfg(test)]
+#[test]
+fn native_palette_remains_legible_when_system_appearance_is_light() {
+    let context = egui::Context::default();
+    configure_theme(&context);
+    let input = egui::RawInput {
+        system_theme: Some(egui::Theme::Light),
+        ..Default::default()
+    };
+    let _ = context.run(input, |context| {
+        let style = context.style();
+        assert!(style.visuals.dark_mode);
+        assert_eq!(style.visuals.override_text_color, Some(PAPER));
+        assert_eq!(style.visuals.widgets.inactive.weak_bg_fill, PANEL_HI);
+    });
 }
 
 fn style() -> egui::Style {
