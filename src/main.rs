@@ -27,6 +27,8 @@ struct Args {
     capture: Option<PathBuf>,
     #[arg(long, hide = true, requires = "capture")]
     capture_history: bool,
+    #[arg(long, hide = true, requires = "capture")]
+    capture_compact: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -116,7 +118,13 @@ enum Command {
 fn main() -> Result<()> {
     let args = Args::parse();
     let Some(command) = args.command else {
-        return open_desktop(args.vault, args.demo, args.capture, args.capture_history);
+        return open_desktop(
+            args.vault,
+            args.demo,
+            args.capture,
+            args.capture_history,
+            args.capture_compact,
+        );
     };
     ensure!(
         args.vault.is_none() && !args.demo && args.capture.is_none(),
@@ -232,19 +240,21 @@ fn open_desktop(
     demo: bool,
     capture: Option<PathBuf>,
     capture_history: bool,
+    capture_compact: bool,
 ) -> Result<()> {
     if demo {
         let (_fixture, vault) = demo::create()?;
-        return desktop::run(Some(vault), capture, capture_history);
+        return desktop::run(Some(vault), capture, capture_history, capture_compact);
     }
     desktop::run(
         vault.as_deref().map(Vault::open).transpose()?,
         capture,
         capture_history,
+        capture_compact,
     )
 }
 
 #[cfg(not(feature = "desktop"))]
-fn open_desktop(_: Option<PathBuf>, _: bool, _: Option<PathBuf>, _: bool) -> Result<()> {
+fn open_desktop(_: Option<PathBuf>, _: bool, _: Option<PathBuf>, _: bool, _: bool) -> Result<()> {
     anyhow::bail!("Desktop support is disabled. Pass a command or rebuild with default features.");
 }

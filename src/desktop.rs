@@ -111,7 +111,12 @@ struct BeforelineApp {
     capture_requested: bool,
 }
 
-pub fn run(vault: Option<Vault>, capture: Option<PathBuf>, search_visible: bool) -> Result<()> {
+pub fn run(
+    vault: Option<Vault>,
+    capture: Option<PathBuf>,
+    search_visible: bool,
+    compact_capture: bool,
+) -> Result<()> {
     let capture_outcome = capture.as_ref().map(|_| Arc::new(OnceLock::new()));
     let outcome_handle = capture_outcome.clone();
     let mut wgpu_options = egui_wgpu::WgpuConfiguration::default();
@@ -125,7 +130,11 @@ pub fn run(vault: Option<Vault>, capture: Option<PathBuf>, search_visible: bool)
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1500.0, 980.0])
+            .with_inner_size(if compact_capture {
+                [1050.0, 690.0]
+            } else {
+                [1500.0, 980.0]
+            })
             .with_min_inner_size([1050.0, 690.0])
             .with_icon(theme::window_icon()?),
         ..Default::default()
@@ -1118,7 +1127,7 @@ impl BeforelineApp {
             });
     }
 
-    fn inspector_panel(&mut self, context: &egui::Context) {
+    fn inspector_panel(&mut self, context: &egui::Context) -> bool {
         let width = if context.screen_rect().width() < 1190.0 {
             290.0
         } else {
@@ -1128,7 +1137,11 @@ impl BeforelineApp {
             .resizable(true)
             .default_width(width)
             .width_range(285.0..=440.0)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(14)))
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::same(14)),
+            )
             .show(context, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.search_visible, false, "File inspector");
@@ -1138,37 +1151,62 @@ impl BeforelineApp {
                 ui.separator();
                 if self.search_visible {
                     self.history_search_panel(ui);
-                    return;
+                    return true;
                 }
-                let Some(index) = self.selected_change else {
-                    if self.history.is_empty() {
-                        ui.label(RichText::new("Open a vault to compare files.").color(SOFT));
-                    } else {
-                        ui.label(RichText::new("Select a changed file to inspect its path, size, and text preview.").color(SOFT));
-                    }
-                    self.restore_controls(ui, None);
-                    return;
-                };
-                let Some(change) = self.changes.get(index).cloned() else {
-                    self.restore_controls(ui, None);
-                    return;
-                };
-                let (tone, label) = change_tone(&change.kind);
-                status_pill(ui, tone, label);
-                ui.add_space(7.0);
-                ui.add(egui::Label::new(RichText::new(&change.path).size(15.0).strong()).wrap());
-                if let Some(source) = change.before_path.as_deref().filter(|path| *path != change.path) {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(format!("Moved from  {source}")).size(11.0).color(SOFT));
-                }
-                ui.add_space(10.0);
-                self.file_metadata(ui, &change);
-                ui.add_space(10.0);
-                self.preview_panel(ui);
-                ui.add_space(12.0);
-                self.restore_controls(ui, Some(&change));
-                self.snapshot_warnings(ui);
-            });
+                let change = self
+                    .selected_change
+                    .and_then(|index| self.changes.get(index))
+                    .cloned();
+                let recovery_fits = self.before_snapshot.is_none()
+                    || egui::TopBottomPanel::bottom("inspect_recovery")
+                        .exact_height(108.0)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(PANEL)
+                                .inner_margin(egui::Margin::symmetric(1, 6)),
+                        )
+                        .show_inside(ui, |ui| self.restore_controls(ui, change.as_ref()))
+                        .inner;
+                egui::ScrollArea::vertical()
+                    .id_salt("inspector_details")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.inspect_details(ui, change.as_ref()));
+                recovery_fits
+            })
+            .inner
+    }
+
+    fn inspect_details(&self, ui: &mut egui::Ui, change: Option<&Change>) {
+        let Some(change) = change else {
+            let text = if self.history.is_empty() {
+                "Open a vault to compare files."
+            } else {
+                "Select a changed file to inspect its path, size, and text preview."
+            };
+            ui.label(RichText::new(text).color(SOFT));
+            return;
+        };
+        let (tone, label) = change_tone(&change.kind);
+        status_pill(ui, tone, label);
+        ui.add_space(7.0);
+        ui.add(egui::Label::new(RichText::new(&change.path).size(15.0).strong()).wrap());
+        if let Some(source) = change
+            .before_path
+            .as_deref()
+            .filter(|path| *path != change.path)
+        {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("Moved from {source}"))
+                    .size(11.0)
+                    .color(SOFT),
+            );
+        }
+        ui.add_space(10.0);
+        self.file_metadata(ui, change);
+        ui.add_space(10.0);
+        self.preview_panel(ui);
+        self.snapshot_warnings(ui);
     }
 
     fn file_metadata(&self, ui: &mut egui::Ui, change: &Change) {
@@ -1326,8 +1364,7 @@ impl BeforelineApp {
             });
     }
 
-    fn restore_controls(&mut self, ui: &mut egui::Ui, change: Option<&Change>) {
-        ui.separator();
+    fn restore_controls(&mut self, ui: &mut egui::Ui, change: Option<&Change>) -> bool {
         ui.label(
             RichText::new("RECOVER A COPY")
                 .monospace()
@@ -1336,43 +1373,25 @@ impl BeforelineApp {
         );
         let can_restore = self.before_snapshot.is_some() && self.busy_action.is_none();
         let selected_path = change.and_then(|change| self.recoverable_path(change));
-        ui.add_space(4.0);
-        if ui
-            .add_enabled(
-                can_restore,
-                egui::Button::new("Restore before checkpoint…")
-                    .min_size(vec2(ui.available_width(), 32.0)),
-            )
-            .clicked()
-        {
+        let all = ui.add_enabled(
+            can_restore,
+            egui::Button::new("Restore before checkpoint…")
+                .min_size(vec2(ui.available_width(), 32.0)),
+        );
+        if all.clicked() {
             self.begin_restore(Vec::new());
         }
-        if let Some(path) = selected_path {
-            if ui
-                .add_enabled(
-                    can_restore,
-                    egui::Button::new("Restore this old file…")
-                        .min_size(vec2(ui.available_width(), 30.0)),
-                )
-                .clicked()
-            {
-                self.begin_restore(vec![path]);
-            }
-        } else {
-            ui.add_enabled(
-                false,
-                egui::Button::new("Restore selected old file…")
-                    .min_size(vec2(ui.available_width(), 30.0)),
-            );
-        }
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(
-                "Choose a parent folder. A fresh recovery folder will be created inside it.",
-            )
-            .size(10.0)
-            .color(SOFT),
+        let one = ui.add_enabled(
+            can_restore && selected_path.is_some(),
+            egui::Button::new("Restore selected old file…")
+                .min_size(vec2(ui.available_width(), 30.0)),
         );
+        if one.clicked()
+            && let Some(path) = selected_path
+        {
+            self.begin_restore(vec![path]);
+        }
+        ui.clip_rect().contains_rect(all.rect.union(one.rect))
     }
 
     fn recoverable_path(&self, change: &Change) -> Option<String> {
@@ -1919,7 +1938,7 @@ impl BeforelineApp {
         self.history.iter().find(|item| item.id == id)
     }
 
-    fn receive_capture(&mut self, context: &egui::Context) {
+    fn receive_capture(&mut self, context: &egui::Context, recovery_fits: bool) {
         let Some(path) = self.capture.as_ref() else {
             return;
         };
@@ -1938,6 +1957,13 @@ impl BeforelineApp {
                 self.capture_stable_frames = 0;
             }
             if self.capture_stable_frames >= 8 {
+                if !recovery_fits {
+                    self.finish_capture(
+                        Err("Recovery controls fall outside the visible inspector.".into()),
+                        context,
+                    );
+                    return;
+                }
                 let visuals = context.style();
                 if !visuals.visuals.dark_mode || visuals.visuals.override_text_color != Some(PAPER)
                 {
@@ -2005,9 +2031,9 @@ impl eframe::App for BeforelineApp {
         }
         self.header(context);
         self.timeline_panel(context);
-        self.inspector_panel(context);
+        let recovery_fits = self.inspector_panel(context);
         self.main_panel(context);
-        self.receive_capture(context);
+        self.receive_capture(context, recovery_fits);
         if self.capture.is_some() || self.pending_workers > 0 {
             context.request_repaint_after(Duration::from_millis(25));
         } else if self.monitor.is_some() {

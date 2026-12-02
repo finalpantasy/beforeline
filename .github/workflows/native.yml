@@ -80,13 +80,13 @@ jobs:
           export WGPU_BACKEND=vulkan
           export WINIT_UNIX_BACKEND=x11
           export XDG_RUNTIME_DIR="$(mktemp -d)"
-          xvfb-run -a -s '-screen 0 1680x1050x24' python tests/capture_desktop.py 'proof/extracted/Beforeline/beforeline' 'proof/beforeline.png'
+          xvfb-run -a -s '-screen 0 1680x1050x24' python tests/capture_desktop.py 'proof/extracted/Beforeline/beforeline' 'proof/beforeline.png' --compact
       - name: Exercise the native macOS desktop
         if: runner.os == 'macOS'
         env:
           WGPU_BACKEND: metal
         run: |
-          python tests/capture_desktop.py 'proof/extracted/Beforeline/Beforeline.app/Contents/MacOS/beforeline' 'proof/beforeline.png'
+          python tests/capture_desktop.py 'proof/extracted/Beforeline/Beforeline.app/Contents/MacOS/beforeline' 'proof/beforeline.png' --compact
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-${{ matrix.label }}

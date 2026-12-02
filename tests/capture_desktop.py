@@ -8,6 +8,7 @@ parser.add_argument("executable", type=Path)
 parser.add_argument("image", type=Path)
 parser.add_argument("--history", action="store_true")
 parser.add_argument("--welcome", action="store_true")
+parser.add_argument("--compact", action="store_true")
 args = parser.parse_args()
 
 image = args.image.resolve()
@@ -17,6 +18,8 @@ if not args.welcome:
     command.append("--demo")
 if args.history:
     command.append("--capture-history")
+if args.compact:
+    command.append("--capture-compact")
 result = subprocess.run(
     command,
     capture_output=True,
