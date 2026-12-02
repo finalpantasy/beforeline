@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::{
     self, Color32, FontData, FontDefinitions, FontFamily, Mesh, Painter, Pos2, Rect, Shape, Stroke,
     pos2, vec2,
@@ -7,6 +7,8 @@ use std::{
     io::Write,
     process::{Command, Stdio},
     sync::Arc,
+    thread,
+    time::{Duration, Instant},
 };
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(9, 8, 20);
@@ -189,18 +191,34 @@ pub fn speak(text: &str) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context("Start the system voice. On Linux, install espeak-ng to enable speech.")?;
+        .context(if cfg!(target_os = "linux") {
+            "Start the system voice. Install espeak-ng to enable speech."
+        } else {
+            "Start the system voice"
+        })?;
     let text: String = text.chars().take(800).collect();
-    if let Some(mut input) = child.stdin.take() {
-        input
-            .write_all(text.as_bytes())
-            .context("Send the answer to the system voice")?;
+    if let Some(mut input) = child.stdin.take()
+        && let Err(error) = input.write_all(text.as_bytes())
+    {
+        drop(input);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error).context("Send the answer to the system voice");
     }
-    ensure!(
-        child.wait()?.success(),
-        "The system voice could not read this answer."
-    );
-    Ok(())
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            ensure!(
+                status.success(),
+                "The system voice could not read this answer."
+            );
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(60));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    bail!("The system voice timed out.")
 }
 
 #[cfg(windows)]
@@ -212,7 +230,7 @@ fn voice_command() -> Command {
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let mut command = Command::new(executable);
     command.creation_flags(0x0800_0000).args(["-NoProfile", "-NonInteractive", "-Command",
-        "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Speech; $voice = [System.Speech.Synthesis.SpeechSynthesizer]::new(); $voice.Speak([Console]::In.ReadToEnd()); $voice.Dispose()"]);
+        "$ErrorActionPreference = 'Stop'; [Console]::InputEncoding = [Text.UTF8Encoding]::new($false); $voice = New-Object -ComObject SAPI.SpVoice; [void]$voice.Speak([Console]::In.ReadToEnd(), 16)"]);
     command
 }
 
