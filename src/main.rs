@@ -10,11 +10,11 @@ use std::{
 };
 
 #[cfg(feature = "desktop")]
-mod cockpit;
-#[cfg(feature = "desktop")]
 mod demo;
 #[cfg(feature = "desktop")]
 mod desktop;
+#[cfg(feature = "desktop")]
+mod theme;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -26,7 +26,7 @@ struct Args {
     #[arg(long, hide = true)]
     capture: Option<PathBuf>,
     #[arg(long, hide = true, requires = "capture")]
-    capture_inspector: bool,
+    capture_history: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -100,7 +100,7 @@ enum Command {
         #[arg(long)]
         vault: PathBuf,
     },
-    /// Ask Jarvis about saved changes, file locations, recovery, or vault integrity.
+    /// Query saved changes, file locations, recovery, or vault integrity.
     Ask {
         #[arg(long)]
         vault: PathBuf,
@@ -116,7 +116,7 @@ enum Command {
 fn main() -> Result<()> {
     let args = Args::parse();
     let Some(command) = args.command else {
-        return open_desktop(args.vault, args.demo, args.capture, args.capture_inspector);
+        return open_desktop(args.vault, args.demo, args.capture, args.capture_history);
     };
     ensure!(
         args.vault.is_none() && !args.demo && args.capture.is_none(),
@@ -184,7 +184,7 @@ fn main() -> Result<()> {
             let after = to
                 .as_deref()
                 .or_else(|| history.first().map(|entry| entry.id.as_str()))
-                .context("Save a checkpoint before asking Jarvis about file history.")?;
+                .context("Save a checkpoint before searching file history.")?;
             let index = history
                 .iter()
                 .position(|entry| entry.id == after)
@@ -231,16 +231,16 @@ fn open_desktop(
     vault: Option<PathBuf>,
     demo: bool,
     capture: Option<PathBuf>,
-    capture_inspector: bool,
+    capture_history: bool,
 ) -> Result<()> {
     if demo {
         let (_fixture, vault) = demo::create()?;
-        return desktop::run(Some(vault), capture, !capture_inspector);
+        return desktop::run(Some(vault), capture, capture_history);
     }
     desktop::run(
         vault.as_deref().map(Vault::open).transpose()?,
         capture,
-        !capture_inspector,
+        capture_history,
     )
 }
 

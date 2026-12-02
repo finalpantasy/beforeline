@@ -1,4 +1,4 @@
-use crate::cockpit::{
+use crate::theme::{
     self, BACKGROUND as INK, EDGE, ELEVATED as PANEL_HI, PANEL, PAPER, SOFT, TEAL, VIOLET,
 };
 use anyhow::Result;
@@ -64,13 +64,9 @@ enum WorkerEvent {
         epoch: u64,
         result: std::result::Result<beforeline::RestoreSummary, String>,
     },
-    Assistant {
+    Search {
         epoch: u64,
         result: std::result::Result<Answer, String>,
-    },
-    Voice {
-        epoch: u64,
-        result: std::result::Result<(), String>,
     },
 }
 
@@ -100,13 +96,12 @@ struct BeforelineApp {
     busy_action: Option<&'static str>,
     demo_fixtures: Vec<TempDir>,
     notice: Option<(String, bool)>,
-    assistant_visible: bool,
-    assistant_focus: bool,
-    assistant_input: String,
-    assistant_question: String,
-    assistant_answer: Option<std::result::Result<Answer, String>>,
-    assistant_pending: bool,
-    speaking: bool,
+    search_visible: bool,
+    search_focus: bool,
+    search_input: String,
+    search_question: String,
+    search_answer: Option<std::result::Result<Answer, String>>,
+    search_pending: bool,
     motion: bool,
     phase: f32,
     capture: Option<PathBuf>,
@@ -116,7 +111,7 @@ struct BeforelineApp {
     capture_requested: bool,
 }
 
-pub fn run(vault: Option<Vault>, capture: Option<PathBuf>, assistant_visible: bool) -> Result<()> {
+pub fn run(vault: Option<Vault>, capture: Option<PathBuf>, search_visible: bool) -> Result<()> {
     let capture_outcome = capture.as_ref().map(|_| Arc::new(OnceLock::new()));
     let outcome_handle = capture_outcome.clone();
     let mut wgpu_options = egui_wgpu::WgpuConfiguration::default();
@@ -132,7 +127,7 @@ pub fn run(vault: Option<Vault>, capture: Option<PathBuf>, assistant_visible: bo
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1500.0, 980.0])
             .with_min_inner_size([1050.0, 690.0])
-            .with_icon(cockpit::window_icon()?),
+            .with_icon(theme::window_icon()?),
         ..Default::default()
     };
     eframe::run_native(
@@ -144,7 +139,7 @@ pub fn run(vault: Option<Vault>, capture: Option<PathBuf>, assistant_visible: bo
                 vault,
                 capture,
                 outcome_handle,
-                assistant_visible,
+                search_visible,
             )))
         }),
     )
@@ -165,10 +160,10 @@ impl BeforelineApp {
         vault: Option<Vault>,
         capture: Option<PathBuf>,
         capture_outcome: Option<CaptureOutcome>,
-        assistant_visible: bool,
+        search_visible: bool,
     ) -> Self {
         context.egui_ctx.set_style(style());
-        cockpit::install_fonts(&context.egui_ctx);
+        theme::install_fonts(&context.egui_ctx);
         let (workers_tx, workers_rx) = mpsc::channel();
         let mut app = Self {
             vault: None,
@@ -196,13 +191,12 @@ impl BeforelineApp {
             busy_action: None,
             demo_fixtures: Vec::new(),
             notice: None,
-            assistant_visible,
-            assistant_focus: false,
-            assistant_input: String::new(),
-            assistant_question: String::new(),
-            assistant_answer: None,
-            assistant_pending: false,
-            speaking: false,
+            search_visible,
+            search_focus: false,
+            search_input: String::new(),
+            search_question: String::new(),
+            search_answer: None,
+            search_pending: false,
             motion: true,
             phase: 3.0,
             capture,
@@ -251,11 +245,10 @@ impl BeforelineApp {
         self.preview_loading = false;
         self.switching = true;
         self.busy_action = Some(label);
-        self.assistant_input.clear();
-        self.assistant_question.clear();
-        self.assistant_answer = None;
-        self.assistant_pending = false;
-        self.speaking = false;
+        self.search_input.clear();
+        self.search_question.clear();
+        self.search_answer = None;
+        self.search_pending = false;
         self.epoch
     }
 
@@ -553,7 +546,7 @@ impl BeforelineApp {
                                 .position(|change| change.kind == ChangeKind::Modified)
                                 .or_else(|| (!self.changes.is_empty()).then_some(0));
                             self.request_preview();
-                            if self.assistant_question.is_empty() && self.assistant_visible {
+                            if self.search_question.is_empty() && self.search_visible {
                                 self.ask_prompt("What changed?".into());
                             }
                         }
@@ -621,15 +614,9 @@ impl BeforelineApp {
                         Err(error) => self.set_notice(&format!("Restore failed: {error}"), true),
                     }
                 }
-                WorkerEvent::Assistant { epoch, result } if epoch == self.epoch => {
-                    self.assistant_pending = false;
-                    self.assistant_answer = Some(result);
-                }
-                WorkerEvent::Voice { epoch, result } if epoch == self.epoch => {
-                    self.speaking = false;
-                    if let Err(error) = result {
-                        self.set_notice(&error, true);
-                    }
+                WorkerEvent::Search { epoch, result } if epoch == self.epoch => {
+                    self.search_pending = false;
+                    self.search_answer = Some(result);
                 }
                 _ => {}
             }
@@ -702,37 +689,22 @@ impl BeforelineApp {
             return;
         };
         let question = question.trim().to_owned();
-        if question.is_empty() || self.assistant_pending {
+        if question.is_empty() || self.search_pending {
             return;
         }
         let before = self.before_id.clone();
         let history = self.history.clone();
         let epoch = self.epoch;
         let tx = self.workers_tx.clone();
-        self.assistant_question.clone_from(&question);
-        self.assistant_pending = true;
-        self.assistant_answer = None;
-        self.assistant_input.clear();
+        self.search_question.clone_from(&question);
+        self.search_pending = true;
+        self.search_answer = None;
+        self.search_input.clear();
         self.pending_workers += 1;
         thread::spawn(move || {
             let result = ask(&vault, &history, before.as_deref(), &after, &question)
                 .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(WorkerEvent::Assistant { epoch, result });
-        });
-    }
-
-    fn read_answer(&mut self, answer: &Answer) {
-        if self.speaking {
-            return;
-        }
-        let epoch = self.epoch;
-        let tx = self.workers_tx.clone();
-        let spoken = format!("{}. {}", answer.heading, answer.detail);
-        self.speaking = true;
-        self.pending_workers += 1;
-        thread::spawn(move || {
-            let result = cockpit::speak(&spoken).map_err(|error| format!("{error:#}"));
-            let _ = tx.send(WorkerEvent::Voice { epoch, result });
+            let _ = tx.send(WorkerEvent::Search { epoch, result });
         });
     }
 
@@ -744,72 +716,51 @@ impl BeforelineApp {
         self.load_pair();
     }
 
-    fn jarvis_panel(&mut self, ui: &mut egui::Ui) {
-        let (art, _) = ui.allocate_exact_size(vec2(ui.available_width(), 104.0), Sense::hover());
-        let painter = ui.painter();
-        cockpit::field(painter, art, self.phase, 0.88);
-        let orbital_center = egui::pos2(art.left() + art.width() * 0.78, art.center().y);
-        cockpit::orbit(
-            &painter.with_clip_rect(art),
-            orbital_center,
-            39.0,
-            self.phase,
-        );
-        painter.rect_stroke(art, 7.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
-        painter.text(
-            art.left_top() + vec2(15.0, 19.0),
-            egui::Align2::LEFT_TOP,
-            "Jarvis",
-            egui::FontId::proportional(29.0),
-            PAPER,
-        );
-        painter.text(
-            art.left_top() + vec2(16.0, 58.0),
-            egui::Align2::LEFT_TOP,
-            "Offline vault assistant",
-            egui::FontId::proportional(12.0),
-            TEAL,
+    fn history_search_panel(&mut self, ui: &mut egui::Ui) {
+        let panel_width = ui.available_width();
+        ui.label(
+            RichText::new("Search saved checkpoints")
+                .size(19.0)
+                .strong(),
         );
         ui.add_space(5.0);
-        let can_ask = self.after_id.is_some() && !self.assistant_pending;
+        let can_ask = self.after_id.is_some() && !self.search_pending;
         let mut submitted = false;
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 61.0).max(55.0);
+            let width = (panel_width - 84.0).max(45.0);
             let response = ui.add_enabled(
                 can_ask,
-                egui::TextEdit::singleline(&mut self.assistant_input)
+                egui::TextEdit::singleline(&mut self.search_input)
                     .char_limit(350)
                     .desired_width(width)
-                    .hint_text("Ask about your files…"),
+                    .hint_text("Find a file…"),
             );
-            if self.assistant_focus && can_ask {
+            if self.search_focus && can_ask {
                 response.request_focus();
-                self.assistant_focus = false;
+                self.search_focus = false;
             }
             let enter = (response.lost_focus() || response.has_focus())
                 && ui.input(|input| input.key_pressed(egui::Key::Enter));
             submitted = ui
-                .add_enabled(can_ask, egui::Button::new(RichText::new("Ask").color(TEAL)))
+                .add_enabled(
+                    can_ask,
+                    egui::Button::new(RichText::new("Search").color(TEAL)),
+                )
                 .clicked()
                 || enter;
         });
         if submitted && can_ask {
-            self.ask_prompt(self.assistant_input.clone());
+            self.ask_prompt(self.search_input.clone());
         }
         if self.after_id.is_none() {
-            ui.label(
-                RichText::new("Open a vault with a saved checkpoint to ask Jarvis.").color(SOFT),
-            );
+            ui.label(RichText::new("Open a vault with at least one saved checkpoint.").color(SOFT));
             return;
         }
         ui.horizontal_wrapped(|ui| {
             for (label, question) in [
-                ("What changed?", "What changed?"),
-                ("What was deleted?", "What was deleted?"),
-                (
-                    "Where should I rewind?",
-                    "Which checkpoint should I restore?",
-                ),
+                ("Summarize changes", "What changed?"),
+                ("Show deletions", "What was deleted?"),
+                ("Recovery point", "Which checkpoint should I restore?"),
                 ("Verify vault", "Verify vault"),
             ] {
                 if ui
@@ -824,13 +775,13 @@ impl BeforelineApp {
             }
         });
         ui.add_space(7.0);
-        if self.assistant_pending {
+        if self.search_pending {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Reading saved checkpoints…");
             });
         }
-        let Some(answer) = self.assistant_answer.clone() else {
+        let Some(answer) = self.search_answer.clone() else {
             return;
         };
         let answer = match answer {
@@ -841,7 +792,8 @@ impl BeforelineApp {
             }
         };
         egui::ScrollArea::vertical()
-            .id_salt("jarvis_answer")
+            .id_salt("history_search_results")
+            .max_width(panel_width)
             .show(ui, |ui| {
                 egui::Frame::new()
                     .fill(PANEL_HI)
@@ -849,9 +801,9 @@ impl BeforelineApp {
                     .corner_radius(8.0)
                     .inner_margin(egui::Margin::same(11))
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+                        ui.set_width((panel_width - 28.0).max(0.0));
                         ui.label(
-                            RichText::new(&self.assistant_question)
+                            RichText::new(&self.search_question)
                                 .size(11.0)
                                 .color(VIOLET),
                         );
@@ -862,19 +814,6 @@ impl BeforelineApp {
                                 && ui.button("Review comparison").clicked()
                             {
                                 self.review(review.clone());
-                            }
-                            if ui
-                                .add_enabled(
-                                    !self.speaking,
-                                    egui::Button::new(if self.speaking {
-                                        "Reading…"
-                                    } else {
-                                        "Read aloud"
-                                    }),
-                                )
-                                .clicked()
-                            {
-                                self.read_answer(&answer);
                             }
                         });
                     });
@@ -905,7 +844,7 @@ impl BeforelineApp {
                         if let (Some(checkpoint), Some(latest)) =
                             (&item.checkpoint, self.history.first())
                         {
-                            self.assistant_visible = false;
+                            self.search_visible = false;
                             self.review(Review {
                                 before: Some(checkpoint.clone()),
                                 after: latest.id.clone(),
@@ -917,7 +856,7 @@ impl BeforelineApp {
                             .position(|change| change.path == item.label)
                         {
                             self.selected_change = Some(index);
-                            self.assistant_visible = false;
+                            self.search_visible = false;
                             self.request_preview();
                         }
                     }
@@ -938,7 +877,7 @@ impl BeforelineApp {
                     let painter = ui.painter();
                     painter.rect_filled(mark, 9.0, PANEL_HI);
                     painter.rect_stroke(mark, 9.0, Stroke::new(1.0, VIOLET), StrokeKind::Inside);
-                    cockpit::orbit(painter, mark.center(), 10.0, self.phase);
+                    theme::orbit(painter, mark.center(), 10.0, self.phase);
                     ui.add_space(2.0);
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Beforeline").size(22.0).strong());
@@ -1182,18 +1121,18 @@ impl BeforelineApp {
             .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(14)))
             .show(context, |ui| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.assistant_visible, true, RichText::new("Jarvis").color(TEAL))
+                    ui.selectable_value(&mut self.search_visible, false, "File inspector");
+                    ui.selectable_value(&mut self.search_visible, true, "History search")
                         .on_hover_text("Command or Ctrl+K");
-                    ui.selectable_value(&mut self.assistant_visible, false, "File inspector");
                 });
                 ui.separator();
-                if self.assistant_visible {
-                    self.jarvis_panel(ui);
+                if self.search_visible {
+                    self.history_search_panel(ui);
                     return;
                 }
                 let Some(index) = self.selected_change else {
                     if self.history.is_empty() {
-                        ui.label(RichText::new("A closer look will live here.").color(SOFT));
+                        ui.label(RichText::new("Open a vault to compare files.").color(SOFT));
                     } else {
                         ui.label(RichText::new("Select a changed file to inspect its path, size, and text preview.").color(SOFT));
                     }
@@ -1471,7 +1410,7 @@ impl BeforelineApp {
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(context, |ui| {
-                cockpit::field(ui.painter(), ui.max_rect().expand(16.0), self.phase, 0.61);
+                theme::field(ui.painter(), ui.max_rect().expand(16.0), self.phase, 0.61);
                 if self.vault.is_none() {
                     self.empty_state(ui);
                     return;
@@ -1553,10 +1492,10 @@ impl BeforelineApp {
     fn vault_overview(&mut self, ui: &mut egui::Ui) {
         let (hero, _) = ui.allocate_exact_size(vec2(ui.available_width(), 153.0), Sense::hover());
         let painter = ui.painter();
-        cockpit::field(painter, hero, self.phase, 1.15);
+        theme::field(painter, hero, self.phase, 1.15);
         let center = egui::pos2(hero.left() + hero.width() * 0.77, hero.center().y);
         let orbital_radius = (hero.width() * 0.105).clamp(33.0, 70.0);
-        cockpit::orbit(
+        theme::orbit(
             &painter.with_clip_rect(hero),
             center,
             orbital_radius,
@@ -1592,13 +1531,13 @@ impl BeforelineApp {
         if ui
             .add_enabled(
                 self.after_id.is_some(),
-                egui::Button::new(RichText::new("Ask Jarvis").color(TEAL))
+                egui::Button::new(RichText::new("Search history").color(TEAL))
                     .fill(Color32::from_rgb(32, 39, 58)),
             )
             .clicked()
         {
-            self.assistant_visible = true;
-            self.assistant_focus = true;
+            self.search_visible = true;
+            self.search_focus = true;
         }
     }
 
@@ -1610,8 +1549,8 @@ impl BeforelineApp {
                 Sense::hover(),
             );
             let painter = ui.painter();
-            cockpit::field(painter, art, self.phase, 1.2);
-            cockpit::orbit(&painter.with_clip_rect(art), art.center(), 67.0, self.phase);
+            theme::field(painter, art, self.phase, 1.2);
+            theme::orbit(&painter.with_clip_rect(art), art.center(), 67.0, self.phase);
             painter.rect_stroke(art, 12.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
             ui.add_space(18.0);
             ui.label(RichText::new("Rewind your files.").size(34.0).strong());
@@ -1949,7 +1888,7 @@ impl BeforelineApp {
                     });
                 if let Some(index) = selected {
                     self.selected_change = Some(index);
-                    self.assistant_visible = false;
+                    self.search_visible = false;
                     self.request_preview();
                 }
             });
@@ -2036,8 +1975,8 @@ impl eframe::App for BeforelineApp {
         self.process_worker_events();
         self.poll_monitor();
         if context.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
-            self.assistant_visible = true;
-            self.assistant_focus = true;
+            self.search_visible = true;
+            self.search_focus = true;
         }
         if self.motion && self.capture.is_none() && context.input(|input| input.focused) {
             self.phase = context.input(|input| input.time) as f32;

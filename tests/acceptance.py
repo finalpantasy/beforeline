@@ -235,28 +235,28 @@ class Acceptance:
         def ask(question: str) -> dict[str, Any]:
             answer, _ = self.command("ask", "--vault", self.vault, "--from", first,
                                      "--to", second, "--question", question)
-            require(isinstance(answer, dict), f"Jarvis returned an invalid answer: {answer!r}")
+            require(isinstance(answer, dict), f"History search returned an invalid answer: {answer!r}")
             return answer
 
         overview = ask("What changed?")
         require(overview["heading"] == f"{len(changes)} files changed" and
                 overview["action"]["before"] == first and overview["action"]["after"] == second,
-                f"Jarvis summary did not match the comparison: {overview!r}")
+                f"History search summary did not match the comparison: {overview!r}")
         moves = ask("What moved?")
         require(moves["heading"] == "1 file moved" and moves["action"]["filter"] == "moved"
                 and moves["evidence"][0]["label"] == "nested/renamed.txt",
-                f"Jarvis did not identify the unique move: {moves!r}")
-        found = ask("Find delete.txt")
+                f"History search did not identify the unique move: {moves!r}")
+        found = ask("delete.txt")
         require(found["evidence"][0]["checkpoint"] == first
                 and found["evidence"][0]["label"] == "delete.txt",
-                f"Jarvis missed the file that only exists in history: {found!r}")
+                f"History search missed the file that only exists in history: {found!r}")
         recovery = ask("Which checkpoint should I restore?")
         require(recovery["action"]["before"] == first and tree(self.parent) == {},
                 f"Recovery guidance did not remain a read-only recommendation: {recovery!r}")
         no_match = ask("Find nonexistent-file-921.txt")
         require(no_match["evidence"] == [] and no_match["action"] is None,
-                f"Jarvis fabricated a file location: {no_match!r}")
-        self.checks.append("Jarvis grounds change counts, moves, historical search, and recovery guidance in the vault")
+                f"History search fabricated a file location: {no_match!r}")
+        self.checks.append("History search grounds change counts, moves, historical search, and recovery guidance in the vault")
 
         (self.parent / "keep.txt").write_bytes(b"existing parent content must survive\n")
         old_recovery = self.recover(first, first_tree)
@@ -278,7 +278,7 @@ class Acceptance:
         healthy, _ = self.command("verify", "--vault", self.vault)
         require(isinstance(healthy, dict) and healthy.get("issues") == [],
                 f"Healthy verification did not report empty issues: {healthy!r}")
-        require(ask("Verify vault")["heading"] == "Vault verified", "Jarvis failed to verify a healthy vault")
+        require(ask("Verify vault")["heading"] == "Vault verified", "History search failed to verify a healthy vault")
         self.checks.append("healthy vault integrity verification")
         self.watch()
 

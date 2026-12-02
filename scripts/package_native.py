@@ -77,7 +77,7 @@ def main():
     with TemporaryDirectory() as scratch:
         package = Path(scratch) / "Beforeline"
         package.mkdir()
-        for document in ("README.md", "LICENSE", "docs/beforeline.png", "docs/inspector.png", "assets/SpaceGrotesk-OFL.txt"):
+        for document in ("README.md", "LICENSE", "docs/beforeline.png", "docs/history-search.png", "assets/SpaceGrotesk-OFL.txt"):
             destination = package / document
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(root / document, destination)

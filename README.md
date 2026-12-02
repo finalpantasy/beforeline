@@ -4,7 +4,7 @@
 
 **[Download Beforeline](https://github.com/finalpantasy/beforeline/releases/latest)** · [Support on Ko-fi](https://ko-fi.com/finalpantasy)
 
-![Beforeline’s starfield interface showing a file timeline and Jarvis’s answer about an interrupted sync](docs/beforeline.png)
+![Beforeline comparing two checkpoints after an interrupted sync, with changed lines and recovery options in the file inspector](docs/beforeline.png)
 
 ## Get started
 
@@ -20,17 +20,17 @@ On Ubuntu, install any missing desktop libraries with `sudo apt install libxkbco
 
 Create a vault outside the folder you want to protect. Turn on monitoring to capture settled changes as they happen, or record a checkpoint before running a bulk operation so you have a version to return to. Pick two checkpoints. Then recover the earlier checkpoint or a selected file and inspect the recovered copy in its own folder.
 
-## Ask Jarvis
+## Search file history
 
-Open Jarvis with **Ctrl+K** on Windows and Linux or **Command+K** on macOS. Ask what changed, where a file last appeared, or which checkpoint to review before restoring. Jarvis reads the vault locally, cites the saved paths and checkpoints, and opens comparisons for you to inspect.
+Open **History search** with **Ctrl+K** on Windows and Linux or **Command+K** on macOS. Enter a filename to find the latest saved version, or open a filtered comparison to review an earlier checkpoint.
 
-- **What was deleted?** counts removed files and opens the filtered comparison.
-- **Find notes.txt** searches the most recent 64 checkpoints for saved paths.
+- **Show deletions** counts removed files and opens the filtered comparison.
+- **notes.txt** searches the most recent 64 checkpoints for saved paths.
 - **Verify vault** checks stored content against its recorded size and hash.
 
-**Read aloud** uses the system voice on Windows and macOS or `espeak-ng` on Linux. Use **Motion on/off** to pause the animated stars.
+Use **Motion on/off** to pause the animated background.
 
-![The Beforeline file inspector displaying added and removed Markdown lines with recovery buttons](docs/inspector.png)
+![Beforeline history search showing a change summary and the saved paths behind it](docs/history-search.png)
 
 ## What the vault captures
 

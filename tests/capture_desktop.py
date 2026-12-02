@@ -6,7 +6,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser()
 parser.add_argument("executable", type=Path)
 parser.add_argument("image", type=Path)
-parser.add_argument("--inspector", action="store_true")
+parser.add_argument("--history", action="store_true")
 parser.add_argument("--welcome", action="store_true")
 args = parser.parse_args()
 
@@ -15,8 +15,8 @@ image.parent.mkdir(parents=True, exist_ok=True)
 command = [str(args.executable.resolve()), "--capture", str(image)]
 if not args.welcome:
     command.append("--demo")
-if args.inspector:
-    command.append("--capture-inspector")
+if args.history:
+    command.append("--capture-history")
 result = subprocess.run(
     command,
     capture_output=True,

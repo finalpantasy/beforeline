@@ -53,8 +53,9 @@ pub fn ask(
     match interpret(question) {
         Question::Find(needle) => find(vault, history, needle),
         Question::Help => Ok(Answer {
-            heading: "Ask about your saved files".into(),
-            detail: "Try “what changed?”, “what moved?”, “find notes.txt”, “which checkpoint should I restore?” or “verify vault”.".into(),
+            heading: "Search saved checkpoints".into(),
+            detail: "Enter a filename, or use “what changed?”, “what moved?” or “verify vault”."
+                .into(),
             evidence: Vec::new(),
             action: None,
         }),
@@ -62,8 +63,24 @@ pub fn ask(
             let audit = verify(vault)?;
             let issue_count = audit.issues.len();
             Ok(Answer {
-                heading: if issue_count == 0 { "Vault verified".into() } else { format!("{} found", quantity(issue_count, "integrity issue", "integrity issues")) },
-                detail: format!("Checked {} across {}. {}.", quantity(audit.blobs, "stored file version", "stored file versions"), quantity(audit.snapshots, "checkpoint", "checkpoints"), if issue_count == 0 { "All referenced data matched its recorded hash and size" } else { "Use the vault integrity report for the affected paths" }),
+                heading: if issue_count == 0 {
+                    "Vault verified".into()
+                } else {
+                    format!(
+                        "{} found",
+                        quantity(issue_count, "integrity issue", "integrity issues")
+                    )
+                },
+                detail: format!(
+                    "Checked {} across {}. {}.",
+                    quantity(audit.blobs, "stored file version", "stored file versions"),
+                    quantity(audit.snapshots, "checkpoint", "checkpoints"),
+                    if issue_count == 0 {
+                        "All referenced data matched its recorded hash and size"
+                    } else {
+                        "Use the vault integrity report for the affected paths"
+                    }
+                ),
                 evidence: Vec::new(),
                 action: None,
             })
@@ -93,6 +110,15 @@ fn interpret(question: &str) -> Question<'_> {
                 return Question::Find(needle);
             }
         }
+    }
+    let path = raw.trim_matches(['"', '\'']);
+    let has_extension = path.rsplit_once('.').is_some_and(|(_, extension)| {
+        !extension.is_empty()
+            && extension.len() <= 10
+            && extension.chars().all(char::is_alphanumeric)
+    });
+    if path.contains(['/', '\\']) || has_extension {
+        return Question::Find(path);
     }
     let words: BTreeSet<_> = lower.split(|c: char| !c.is_alphanumeric()).collect();
     if words.contains("verify") || words.contains("integrity") || words.contains("corrupt") {
@@ -133,8 +159,10 @@ fn interpret(question: &str) -> Question<'_> {
     .any(|word| words.contains(word))
     {
         Question::Summary
-    } else {
+    } else if raw.is_empty() || lower == "help" {
         Question::Help
+    } else {
+        Question::Find(path)
     }
 }
 
@@ -367,6 +395,10 @@ mod tests {
             Question::Find("Árbol.md")
         ));
         assert!(matches!(interpret("where did go"), Question::Find("go")));
+        assert!(matches!(
+            interpret("Missing readings.csv"),
+            Question::Find("Missing readings.csv")
+        ));
     }
 
     #[test]
