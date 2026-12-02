@@ -1,0 +1,108 @@
+name: Native builds
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            label: macOS-arm64
+            executable: beforeline
+          - runner: macos-15-intel
+            label: macOS-x86_64
+            executable: beforeline
+          - runner: ubuntu-24.04
+            label: Linux-x86_64
+            executable: beforeline
+          - runner: ubuntu-24.04-arm
+            label: Linux-arm64
+            executable: beforeline
+          - runner: windows-2025
+            label: Windows-x86_64
+            executable: beforeline.exe
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev libvulkan1 mesa-vulkan-drivers xvfb xauth
+      - name: Select Rust toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup override set 1.96.0
+      - name: Build and test
+        run: |
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then
+            export RUSTFLAGS='-C target-feature=+crt-static'
+          fi
+          cargo test --release --locked
+          cargo build --release --locked
+      - name: Package and verify recovery from the archive
+        run: |
+          python scripts/package_native.py --exe 'target/release/${{ matrix.executable }}' --platform '${{ matrix.label }}' --output dist --extract proof/extracted
+          bin='proof/extracted/Beforeline/${{ matrix.executable }}'
+          if [[ "$RUNNER_OS" == 'macOS' ]]; then
+            bin='proof/extracted/Beforeline/Beforeline.app/Contents/MacOS/beforeline'
+            codesign --verify --strict 'proof/extracted/Beforeline/Beforeline.app'
+          fi
+          "$bin" --version
+          python tests/acceptance.py --exe "$bin"
+      - name: Exercise the native Linux desktop
+        if: runner.os == 'Linux'
+        run: |
+          export WGPU_BACKEND=vulkan
+          export WINIT_UNIX_BACKEND=x11
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          xvfb-run -a -s '-screen 0 1680x1050x24' python tests/capture_desktop.py 'proof/extracted/Beforeline/beforeline' 'proof/beforeline.png'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: verification-${{ matrix.label }}
+          path: |
+            tests/acceptance-run-*/report.json
+            proof/*.png
+          if-no-files-found: ignore
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: native
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Publish tested archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -c ./*.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes ./*

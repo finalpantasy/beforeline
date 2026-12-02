@@ -1,0 +1,5 @@
+/target/
+/dist/
+/proof/
+/tests/acceptance-run-*/
+__pycache__/
