@@ -2,9 +2,15 @@ name: Native builds
 
 on:
   push:
-    branches: [main]
     tags: ['v*']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a GitHub release after every native build passes
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,7 +50,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-dev libxkbcommon-dev libvulkan1 mesa-vulkan-drivers xvfb xauth
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 libvulkan1 mesa-vulkan-drivers xvfb xauth
       - name: Select Rust toolchain
         run: |
           rustup toolchain install 1.96.0 --profile minimal
@@ -53,6 +59,8 @@ jobs:
         run: |
           if [[ "$RUNNER_OS" == 'Windows' ]]; then
             export RUSTFLAGS='-C target-feature=+crt-static'
+          elif [[ "$RUNNER_OS" == 'macOS' ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=13.0
           fi
           cargo test --release --locked
           cargo build --release --locked
@@ -73,6 +81,13 @@ jobs:
           export WINIT_UNIX_BACKEND=x11
           export XDG_RUNTIME_DIR="$(mktemp -d)"
           xvfb-run -a -s '-screen 0 1680x1050x24' python tests/capture_desktop.py 'proof/extracted/Beforeline/beforeline' 'proof/beforeline.png'
+      - name: Capture the macOS desktop when the runner has a graphics session
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        env:
+          WGPU_BACKEND: metal
+        run: |
+          python tests/capture_desktop.py 'proof/extracted/Beforeline/Beforeline.app/Contents/MacOS/beforeline' 'proof/beforeline.png'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-${{ matrix.label }}
@@ -88,12 +103,13 @@ jobs:
           if-no-files-found: ignore
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
     needs: native
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: dist-*
@@ -103,6 +119,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          tag="v$version"
+          args=(--target "$GITHUB_SHA")
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            [[ "$GITHUB_REF_NAME" == "$tag" ]]
+            args=(--verify-tag)
+          fi
           cd dist
           sha256sum -c ./*.sha256
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes ./*
+          notes="$GITHUB_WORKSPACE/docs/releases/$tag.md"
+          if [[ -f "$notes" ]]; then
+            args+=(--notes-file "$notes")
+          else
+            args+=(--generate-notes)
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "Beforeline $version" "${args[@]}" ./*

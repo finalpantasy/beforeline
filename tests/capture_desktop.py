@@ -6,12 +6,19 @@ from pathlib import Path
 parser = argparse.ArgumentParser()
 parser.add_argument("executable", type=Path)
 parser.add_argument("image", type=Path)
+parser.add_argument("--inspector", action="store_true")
+parser.add_argument("--welcome", action="store_true")
 args = parser.parse_args()
 
 image = args.image.resolve()
 image.parent.mkdir(parents=True, exist_ok=True)
+command = [str(args.executable.resolve()), "--capture", str(image)]
+if not args.welcome:
+    command.append("--demo")
+if args.inspector:
+    command.append("--capture-inspector")
 result = subprocess.run(
-    [str(args.executable.resolve()), "--demo", "--capture", str(image)],
+    command,
     capture_output=True,
     text=True,
     encoding="utf-8",

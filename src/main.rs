@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use beforeline::{FileRecord, Monitor, Vault, compare, preview, restore, verify};
+use beforeline::{FileRecord, Monitor, Vault, ask, compare, preview, restore, verify};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use std::{
@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "desktop")]
+mod cockpit;
 #[cfg(feature = "desktop")]
 mod demo;
 #[cfg(feature = "desktop")]
@@ -23,6 +25,8 @@ struct Args {
     demo: bool,
     #[arg(long, hide = true)]
     capture: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "capture")]
+    capture_inspector: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -96,12 +100,23 @@ enum Command {
         #[arg(long)]
         vault: PathBuf,
     },
+    /// Ask Jarvis about saved changes, file locations, recovery, or vault integrity.
+    Ask {
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        question: String,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
     let Some(command) = args.command else {
-        return open_desktop(args.vault, args.demo, args.capture);
+        return open_desktop(args.vault, args.demo, args.capture, args.capture_inspector);
     };
     ensure!(
         args.vault.is_none() && !args.demo && args.capture.is_none(),
@@ -158,6 +173,31 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Ask {
+            vault,
+            question,
+            from,
+            to,
+        } => {
+            let vault = Vault::open(&vault)?;
+            let history = vault.history()?;
+            let after = to
+                .as_deref()
+                .or_else(|| history.first().map(|entry| entry.id.as_str()))
+                .context("Save a checkpoint before asking Jarvis about file history.")?;
+            let index = history
+                .iter()
+                .position(|entry| entry.id == after)
+                .context("The selected comparison checkpoint is absent from the vault.")?;
+            let before = from
+                .as_deref()
+                .or_else(|| history.get(index + 1).map(|entry| entry.id.as_str()));
+            ensure!(
+                before.is_none_or(|id| history.iter().any(|entry| entry.id == id)),
+                "The selected reference checkpoint is absent from the vault."
+            );
+            print_json(&ask(&vault, &history, before, after, &question)?)
+        }
     }
 }
 
@@ -187,15 +227,24 @@ fn watch(vault: Vault, seconds: Option<u64>) -> Result<()> {
 }
 
 #[cfg(feature = "desktop")]
-fn open_desktop(vault: Option<PathBuf>, demo: bool, capture: Option<PathBuf>) -> Result<()> {
+fn open_desktop(
+    vault: Option<PathBuf>,
+    demo: bool,
+    capture: Option<PathBuf>,
+    capture_inspector: bool,
+) -> Result<()> {
     if demo {
         let (_fixture, vault) = demo::create()?;
-        return desktop::run(Some(vault), capture);
+        return desktop::run(Some(vault), capture, !capture_inspector);
     }
-    desktop::run(vault.as_deref().map(Vault::open).transpose()?, capture)
+    desktop::run(
+        vault.as_deref().map(Vault::open).transpose()?,
+        capture,
+        !capture_inspector,
+    )
 }
 
 #[cfg(not(feature = "desktop"))]
-fn open_desktop(_: Option<PathBuf>, _: bool, _: Option<PathBuf>) -> Result<()> {
+fn open_desktop(_: Option<PathBuf>, _: bool, _: Option<PathBuf>, _: bool) -> Result<()> {
     anyhow::bail!("Desktop support is disabled. Pass a command or rebuild with default features.");
 }

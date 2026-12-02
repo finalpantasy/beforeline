@@ -1,7 +1,10 @@
+use crate::cockpit::{
+    self, BACKGROUND as INK, EDGE, ELEVATED as PANEL_HI, PANEL, PAPER, SOFT, TEAL, VIOLET,
+};
 use anyhow::Result;
 use beforeline::{
-    Change, ChangeKind, ContentPreview, DiffLine, LineKind, Monitor, Snapshot, SnapshotSummary,
-    Vault, compare, preview, restore,
+    Answer, Change, ChangeKind, ContentPreview, DiffLine, LineKind, Monitor, Review, Snapshot,
+    SnapshotSummary, Vault, ask, compare, preview, restore,
 };
 use eframe::{egui, egui_wgpu};
 use egui::{Color32, RichText, Sense, Stroke, StrokeKind, vec2};
@@ -17,13 +20,6 @@ use std::{
 };
 use tempfile::TempDir;
 
-const INK: Color32 = Color32::from_rgb(12, 17, 25);
-const PANEL: Color32 = Color32::from_rgb(19, 27, 38);
-const PANEL_HI: Color32 = Color32::from_rgb(25, 36, 50);
-const EDGE: Color32 = Color32::from_rgb(42, 57, 75);
-const PAPER: Color32 = Color32::from_rgb(232, 239, 247);
-const SOFT: Color32 = Color32::from_rgb(145, 164, 185);
-const TEAL: Color32 = Color32::from_rgb(99, 224, 191);
 const GOLD: Color32 = Color32::from_rgb(248, 190, 116);
 const ROSE: Color32 = Color32::from_rgb(248, 125, 145);
 const BLUE: Color32 = Color32::from_rgb(131, 177, 245);
@@ -31,6 +27,7 @@ const GREEN_BG: Color32 = Color32::from_rgb(23, 62, 54);
 const RED_BG: Color32 = Color32::from_rgb(68, 37, 47);
 
 type CaptureOutcome = Arc<OnceLock<std::result::Result<(), String>>>;
+type Compared = (Option<Snapshot>, Snapshot, Vec<Change>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PreviewKey {
@@ -53,7 +50,7 @@ enum WorkerEvent {
         epoch: u64,
         before_id: Option<String>,
         after_id: String,
-        result: std::result::Result<(Option<Snapshot>, Snapshot), String>,
+        result: std::result::Result<Compared, String>,
     },
     Checkpoint {
         epoch: u64,
@@ -66,6 +63,14 @@ enum WorkerEvent {
     Restore {
         epoch: u64,
         result: std::result::Result<beforeline::RestoreSummary, String>,
+    },
+    Assistant {
+        epoch: u64,
+        result: std::result::Result<Answer, String>,
+    },
+    Voice {
+        epoch: u64,
+        result: std::result::Result<(), String>,
     },
 }
 
@@ -81,6 +86,8 @@ struct BeforelineApp {
     selected_change: Option<usize>,
     query: String,
     change_filter: Option<ChangeKind>,
+    row_filter: Option<(String, Option<ChangeKind>)>,
+    visible_changes: Vec<usize>,
     preview_key: Option<PreviewKey>,
     content_preview: Option<ContentPreview>,
     preview_loading: bool,
@@ -93,6 +100,15 @@ struct BeforelineApp {
     busy_action: Option<&'static str>,
     demo_fixtures: Vec<TempDir>,
     notice: Option<(String, bool)>,
+    assistant_visible: bool,
+    assistant_focus: bool,
+    assistant_input: String,
+    assistant_question: String,
+    assistant_answer: Option<std::result::Result<Answer, String>>,
+    assistant_pending: bool,
+    speaking: bool,
+    motion: bool,
+    phase: f32,
     capture: Option<PathBuf>,
     capture_outcome: Option<CaptureOutcome>,
     capture_frames: u16,
@@ -100,7 +116,7 @@ struct BeforelineApp {
     capture_requested: bool,
 }
 
-pub fn run(vault: Option<Vault>, capture: Option<PathBuf>) -> Result<()> {
+pub fn run(vault: Option<Vault>, capture: Option<PathBuf>, assistant_visible: bool) -> Result<()> {
     let capture_outcome = capture.as_ref().map(|_| Arc::new(OnceLock::new()));
     let outcome_handle = capture_outcome.clone();
     let mut wgpu_options = egui_wgpu::WgpuConfiguration::default();
@@ -115,7 +131,8 @@ pub fn run(vault: Option<Vault>, capture: Option<PathBuf>) -> Result<()> {
         wgpu_options,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1500.0, 980.0])
-            .with_min_inner_size([1050.0, 690.0]),
+            .with_min_inner_size([1050.0, 690.0])
+            .with_icon(cockpit::window_icon()?),
         ..Default::default()
     };
     eframe::run_native(
@@ -127,6 +144,7 @@ pub fn run(vault: Option<Vault>, capture: Option<PathBuf>) -> Result<()> {
                 vault,
                 capture,
                 outcome_handle,
+                assistant_visible,
             )))
         }),
     )
@@ -147,8 +165,10 @@ impl BeforelineApp {
         vault: Option<Vault>,
         capture: Option<PathBuf>,
         capture_outcome: Option<CaptureOutcome>,
+        assistant_visible: bool,
     ) -> Self {
         context.egui_ctx.set_style(style());
+        cockpit::install_fonts(&context.egui_ctx);
         let (workers_tx, workers_rx) = mpsc::channel();
         let mut app = Self {
             vault: None,
@@ -162,6 +182,8 @@ impl BeforelineApp {
             selected_change: None,
             query: String::new(),
             change_filter: None,
+            row_filter: None,
+            visible_changes: Vec::new(),
             preview_key: None,
             content_preview: None,
             preview_loading: false,
@@ -174,6 +196,15 @@ impl BeforelineApp {
             busy_action: None,
             demo_fixtures: Vec::new(),
             notice: None,
+            assistant_visible,
+            assistant_focus: false,
+            assistant_input: String::new(),
+            assistant_question: String::new(),
+            assistant_answer: None,
+            assistant_pending: false,
+            speaking: false,
+            motion: true,
+            phase: 3.0,
             capture,
             capture_outcome,
             capture_frames: 0,
@@ -220,6 +251,11 @@ impl BeforelineApp {
         self.preview_loading = false;
         self.switching = true;
         self.busy_action = Some(label);
+        self.assistant_input.clear();
+        self.assistant_question.clear();
+        self.assistant_answer = None;
+        self.assistant_pending = false;
+        self.speaking = false;
         self.epoch
     }
 
@@ -300,6 +336,7 @@ impl BeforelineApp {
     }
 
     fn load_pair(&mut self) {
+        self.row_filter = None;
         let (Some(vault), Some(after_id)) = (self.vault.clone(), self.after_id.clone()) else {
             self.before_snapshot = None;
             self.after_snapshot = None;
@@ -325,7 +362,11 @@ impl BeforelineApp {
                     .map(|id| vault.snapshot(id))
                     .transpose()?;
                 let after = vault.snapshot(&after_id)?;
-                anyhow::Ok((before, after))
+                let changes = match &before {
+                    Some(before) => compare(before, &after),
+                    None => compare(&empty_snapshot(), &after),
+                };
+                anyhow::Ok((before, after, changes))
             })()
             .map_err(|error| format!("{error:#}"));
             let _ = tx.send(WorkerEvent::Pair {
@@ -342,7 +383,7 @@ impl BeforelineApp {
             self.vault.clone(),
             self.after_id.clone(),
             self.selected_change,
-            self.after_snapshot.clone(),
+            self.after_snapshot.as_ref(),
         ) else {
             self.content_preview = None;
             self.preview_key = None;
@@ -352,10 +393,9 @@ impl BeforelineApp {
         let Some(change) = self.changes.get(index).cloned() else {
             return;
         };
-        let before = self.before_snapshot.clone();
+        let before = self.before_snapshot.as_ref();
         let before_path = change.before_path.as_deref().unwrap_or(&change.path);
         let before_record = before
-            .as_ref()
             .and_then(|snapshot| snapshot.files.get(before_path))
             .cloned();
         let after_record = after.files.get(&change.path).cloned();
@@ -502,13 +542,9 @@ impl BeforelineApp {
                 {
                     self.busy_action = None;
                     match result {
-                        Ok((before, after)) => {
-                            self.changes = if let Some(before) = &before {
-                                compare(before, &after)
-                            } else {
-                                let empty = empty_snapshot();
-                                compare(&empty, &after)
-                            };
+                        Ok((before, after, changes)) => {
+                            self.changes = changes;
+                            self.row_filter = None;
                             self.before_snapshot = before;
                             self.after_snapshot = Some(after);
                             self.selected_change = self
@@ -517,6 +553,9 @@ impl BeforelineApp {
                                 .position(|change| change.kind == ChangeKind::Modified)
                                 .or_else(|| (!self.changes.is_empty()).then_some(0));
                             self.request_preview();
+                            if self.assistant_question.is_empty() && self.assistant_visible {
+                                self.ask_prompt("What changed?".into());
+                            }
                         }
                         Err(error) => {
                             self.before_snapshot = None;
@@ -580,6 +619,16 @@ impl BeforelineApp {
                             );
                         }
                         Err(error) => self.set_notice(&format!("Restore failed: {error}"), true),
+                    }
+                }
+                WorkerEvent::Assistant { epoch, result } if epoch == self.epoch => {
+                    self.assistant_pending = false;
+                    self.assistant_answer = Some(result);
+                }
+                WorkerEvent::Voice { epoch, result } if epoch == self.epoch => {
+                    self.speaking = false;
+                    if let Err(error) = result {
+                        self.set_notice(&error, true);
                     }
                 }
                 _ => {}
@@ -648,6 +697,234 @@ impl BeforelineApp {
         self.notice = Some((message.to_owned(), is_error));
     }
 
+    fn ask_prompt(&mut self, question: String) {
+        let (Some(vault), Some(after)) = (self.vault.clone(), self.after_id.clone()) else {
+            return;
+        };
+        let question = question.trim().to_owned();
+        if question.is_empty() || self.assistant_pending {
+            return;
+        }
+        let before = self.before_id.clone();
+        let history = self.history.clone();
+        let epoch = self.epoch;
+        let tx = self.workers_tx.clone();
+        self.assistant_question.clone_from(&question);
+        self.assistant_pending = true;
+        self.assistant_answer = None;
+        self.assistant_input.clear();
+        self.pending_workers += 1;
+        thread::spawn(move || {
+            let result = ask(&vault, &history, before.as_deref(), &after, &question)
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(WorkerEvent::Assistant { epoch, result });
+        });
+    }
+
+    fn read_answer(&mut self, answer: &Answer) {
+        if self.speaking {
+            return;
+        }
+        let epoch = self.epoch;
+        let tx = self.workers_tx.clone();
+        let spoken = format!("{}. {}", answer.heading, answer.detail);
+        self.speaking = true;
+        self.pending_workers += 1;
+        thread::spawn(move || {
+            let result = cockpit::speak(&spoken).map_err(|error| format!("{error:#}"));
+            let _ = tx.send(WorkerEvent::Voice { epoch, result });
+        });
+    }
+
+    fn review(&mut self, review: Review) {
+        self.before_id = review.before;
+        self.after_id = Some(review.after);
+        self.change_filter = review.filter;
+        self.query.clear();
+        self.load_pair();
+    }
+
+    fn jarvis_panel(&mut self, ui: &mut egui::Ui) {
+        let (art, _) = ui.allocate_exact_size(vec2(ui.available_width(), 104.0), Sense::hover());
+        let painter = ui.painter();
+        cockpit::field(painter, art, self.phase, 0.88);
+        let orbital_center = egui::pos2(art.left() + art.width() * 0.78, art.center().y);
+        cockpit::orbit(
+            &painter.with_clip_rect(art),
+            orbital_center,
+            39.0,
+            self.phase,
+        );
+        painter.rect_stroke(art, 7.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
+        painter.text(
+            art.left_top() + vec2(15.0, 19.0),
+            egui::Align2::LEFT_TOP,
+            "Jarvis",
+            egui::FontId::proportional(29.0),
+            PAPER,
+        );
+        painter.text(
+            art.left_top() + vec2(16.0, 58.0),
+            egui::Align2::LEFT_TOP,
+            "Offline vault assistant",
+            egui::FontId::proportional(12.0),
+            TEAL,
+        );
+        ui.add_space(5.0);
+        let can_ask = self.after_id.is_some() && !self.assistant_pending;
+        let mut submitted = false;
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 61.0).max(55.0);
+            let response = ui.add_enabled(
+                can_ask,
+                egui::TextEdit::singleline(&mut self.assistant_input)
+                    .char_limit(350)
+                    .desired_width(width)
+                    .hint_text("Ask about your files…"),
+            );
+            if self.assistant_focus && can_ask {
+                response.request_focus();
+                self.assistant_focus = false;
+            }
+            let enter = (response.lost_focus() || response.has_focus())
+                && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            submitted = ui
+                .add_enabled(can_ask, egui::Button::new(RichText::new("Ask").color(TEAL)))
+                .clicked()
+                || enter;
+        });
+        if submitted && can_ask {
+            self.ask_prompt(self.assistant_input.clone());
+        }
+        if self.after_id.is_none() {
+            ui.label(
+                RichText::new("Open a vault with a saved checkpoint to ask Jarvis.").color(SOFT),
+            );
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (label, question) in [
+                ("What changed?", "What changed?"),
+                ("What was deleted?", "What was deleted?"),
+                (
+                    "Where should I rewind?",
+                    "Which checkpoint should I restore?",
+                ),
+                ("Verify vault", "Verify vault"),
+            ] {
+                if ui
+                    .add_enabled(
+                        can_ask,
+                        egui::Button::new(RichText::new(label).size(10.5)).small(),
+                    )
+                    .clicked()
+                {
+                    self.ask_prompt(question.into());
+                }
+            }
+        });
+        ui.add_space(7.0);
+        if self.assistant_pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Reading saved checkpoints…");
+            });
+        }
+        let Some(answer) = self.assistant_answer.clone() else {
+            return;
+        };
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(error) => {
+                ui.colored_label(ROSE, error);
+                return;
+            }
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("jarvis_answer")
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL_HI)
+                    .stroke(Stroke::new(1.0, EDGE))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(11))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(&self.assistant_question)
+                                .size(11.0)
+                                .color(VIOLET),
+                        );
+                        ui.label(RichText::new(&answer.heading).size(20.0).strong());
+                        ui.label(RichText::new(&answer.detail).size(12.0).color(SOFT));
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(review) = &answer.action
+                                && ui.button("Review comparison").clicked()
+                            {
+                                self.review(review.clone());
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.speaking,
+                                    egui::Button::new(if self.speaking {
+                                        "Reading…"
+                                    } else {
+                                        "Read aloud"
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                self.read_answer(&answer);
+                            }
+                        });
+                    });
+                for item in &answer.evidence {
+                    ui.separator();
+                    let selectable = item.checkpoint.is_some()
+                        || answer.action.as_ref().is_some_and(|review| {
+                            self.before_id == review.before
+                                && self.after_id.as_deref() == Some(&review.after)
+                        });
+                    let response = ui.add(
+                        egui::Label::new(
+                            RichText::new(&item.label).size(11.5).color(if selectable {
+                                PAPER
+                            } else {
+                                SOFT
+                            }),
+                        )
+                        .wrap()
+                        .sense(if selectable {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        }),
+                    );
+                    ui.label(RichText::new(&item.detail).size(10.0).color(SOFT));
+                    if response.clicked() {
+                        if let (Some(checkpoint), Some(latest)) =
+                            (&item.checkpoint, self.history.first())
+                        {
+                            self.assistant_visible = false;
+                            self.review(Review {
+                                before: Some(checkpoint.clone()),
+                                after: latest.id.clone(),
+                                filter: None,
+                            });
+                        } else if let Some(index) = self
+                            .changes
+                            .iter()
+                            .position(|change| change.path == item.label)
+                        {
+                            self.selected_change = Some(index);
+                            self.assistant_visible = false;
+                            self.request_preview();
+                        }
+                    }
+                }
+            });
+    }
+
     fn header(&mut self, context: &egui::Context) {
         egui::TopBottomPanel::top("beforeline_header")
             .frame(
@@ -659,22 +936,9 @@ impl BeforelineApp {
                 ui.horizontal(|ui| {
                     let (mark, _) = ui.allocate_exact_size(vec2(33.0, 33.0), Sense::hover());
                     let painter = ui.painter();
-                    painter.rect_filled(mark, 9.0, Color32::from_rgb(31, 62, 69));
-                    painter.rect_stroke(mark, 9.0, Stroke::new(1.0, TEAL), StrokeKind::Inside);
-                    painter.line_segment(
-                        [
-                            mark.left_top() + vec2(8.0, 11.0),
-                            mark.right_top() + vec2(-8.0, 11.0),
-                        ],
-                        Stroke::new(2.0, TEAL),
-                    );
-                    painter.line_segment(
-                        [
-                            mark.left_bottom() + vec2(8.0, -10.0),
-                            mark.right_bottom() + vec2(-8.0, -10.0),
-                        ],
-                        Stroke::new(2.0, Color32::from_rgb(117, 180, 216)),
-                    );
+                    painter.rect_filled(mark, 9.0, PANEL_HI);
+                    painter.rect_stroke(mark, 9.0, Stroke::new(1.0, VIOLET), StrokeKind::Inside);
+                    cockpit::orbit(painter, mark.center(), 10.0, self.phase);
                     ui.add_space(2.0);
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Beforeline").size(22.0).strong());
@@ -689,14 +953,19 @@ impl BeforelineApp {
                     if self.vault.is_some() {
                         ui.label(RichText::new(&self.root_name).size(14.0).color(PAPER));
                         ui.label(RichText::new("watched folder").size(10.5).color(SOFT));
-                    } else {
-                        ui.label(
-                            RichText::new("A calm record of what changed.")
-                                .size(13.0)
-                                .color(SOFT),
-                        );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(if self.motion {
+                                "Motion on"
+                            } else {
+                                "Motion off"
+                            })
+                            .on_hover_text("Toggle animation in the starfield")
+                            .clicked()
+                        {
+                            self.motion = !self.motion;
+                        }
                         if ui.button("Open vault").clicked() {
                             self.start_open_dialog();
                         }
@@ -913,15 +1182,15 @@ impl BeforelineApp {
             .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(14)))
             .show(context, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("INSPECTOR").monospace().size(11.0).color(SOFT));
-                    if let Some(action) = self.busy_action {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spinner();
-                            ui.label(RichText::new(action).size(10.0).color(SOFT));
-                        });
-                    }
+                    ui.selectable_value(&mut self.assistant_visible, true, RichText::new("Jarvis").color(TEAL))
+                        .on_hover_text("Command or Ctrl+K");
+                    ui.selectable_value(&mut self.assistant_visible, false, "File inspector");
                 });
                 ui.separator();
+                if self.assistant_visible {
+                    self.jarvis_panel(ui);
+                    return;
+                }
                 let Some(index) = self.selected_change else {
                     if self.history.is_empty() {
                         ui.label(RichText::new("A closer look will live here.").color(SOFT));
@@ -1202,6 +1471,7 @@ impl BeforelineApp {
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(context, |ui| {
+                cockpit::field(ui.painter(), ui.max_rect().expand(16.0), self.phase, 0.61);
                 if self.vault.is_none() {
                     self.empty_state(ui);
                     return;
@@ -1240,6 +1510,8 @@ impl BeforelineApp {
                         });
                     ui.add_space(8.0);
                 }
+                self.vault_overview(ui);
+                ui.add_space(12.0);
                 self.comparison_controls(ui);
                 ui.add_space(10.0);
                 self.summary_strip(ui);
@@ -1278,20 +1550,79 @@ impl BeforelineApp {
             });
     }
 
+    fn vault_overview(&mut self, ui: &mut egui::Ui) {
+        let (hero, _) = ui.allocate_exact_size(vec2(ui.available_width(), 153.0), Sense::hover());
+        let painter = ui.painter();
+        cockpit::field(painter, hero, self.phase, 1.15);
+        let center = egui::pos2(hero.left() + hero.width() * 0.77, hero.center().y);
+        let orbital_radius = (hero.width() * 0.105).clamp(33.0, 70.0);
+        cockpit::orbit(
+            &painter.with_clip_rect(hero),
+            center,
+            orbital_radius,
+            self.phase,
+        );
+        painter.rect_stroke(hero, 9.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
+        let content = egui::Rect::from_min_size(
+            hero.min + vec2(22.0, 19.0),
+            vec2((hero.width() * 0.59 - 22.0).max(110.0), 118.0),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(content)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let ui = &mut child;
+        ui.label(
+            RichText::new("FILE HISTORY")
+                .size(10.0)
+                .monospace()
+                .color(VIOLET),
+        );
+        ui.add(egui::Label::new(RichText::new(&self.root_name).size(29.0).strong()).truncate());
+        let count = self.history.len();
+        ui.label(
+            RichText::new(format!(
+                "{count} saved checkpoint{}",
+                if count == 1 { "" } else { "s" }
+            ))
+            .size(12.0)
+            .color(SOFT),
+        );
+        if ui
+            .add_enabled(
+                self.after_id.is_some(),
+                egui::Button::new(RichText::new("Ask Jarvis").color(TEAL))
+                    .fill(Color32::from_rgb(32, 39, 58)),
+            )
+            .clicked()
+        {
+            self.assistant_visible = true;
+            self.assistant_focus = true;
+        }
+    }
+
     fn empty_state(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.13).max(28.0));
-            let (art, _) = ui.allocate_exact_size(vec2(126.0, 104.0), Sense::hover());
+            let (art, _) = ui.allocate_exact_size(
+                vec2(270.0_f32.min(ui.available_width()), 174.0),
+                Sense::hover(),
+            );
             let painter = ui.painter();
-            painter.rect_filled(art, 18.0, PANEL);
-            painter.rect_stroke(art, 18.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
-            painter.line_segment([art.left_center() + vec2(24.0, -14.0), art.right_center() + vec2(-24.0, -14.0)], Stroke::new(4.0, TEAL));
-            painter.line_segment([art.left_center() + vec2(24.0, 2.0), art.right_center() + vec2(-38.0, 2.0)], Stroke::new(4.0, BLUE));
-            painter.line_segment([art.left_center() + vec2(24.0, 18.0), art.right_center() + vec2(-30.0, 18.0)], Stroke::new(4.0, GOLD));
+            cockpit::field(painter, art, self.phase, 1.2);
+            cockpit::orbit(&painter.with_clip_rect(art), art.center(), 67.0, self.phase);
+            painter.rect_stroke(art, 12.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
             ui.add_space(18.0);
-            ui.label(RichText::new("A clear record before things move on.").size(23.0).strong());
+            ui.label(RichText::new("Rewind your files.").size(34.0).strong());
             ui.add_space(6.0);
-            ui.label(RichText::new("Beforeline keeps local checkpoints, shows what changed, and recovers a copy without touching your working folder.").size(13.0).color(SOFT));
+            ui.label(
+                RichText::new(
+                    "Save versions, see what changed, and recover a copy into a fresh folder.",
+                )
+                .size(14.0)
+                .color(SOFT),
+            );
             ui.add_space(20.0);
             ui.horizontal(|ui| {
                 if ui.button("Create a vault").clicked() {
@@ -1300,7 +1631,10 @@ impl BeforelineApp {
                 if ui.button("Open a vault").clicked() {
                     self.start_open_dialog();
                 }
-                if ui.add(egui::Button::new(RichText::new("Try the demo").color(TEAL))).clicked() {
+                if ui
+                    .add(egui::Button::new(RichText::new("Try the demo").color(TEAL)))
+                    .clicked()
+                {
                     self.start_demo();
                 }
             });
@@ -1466,139 +1800,158 @@ impl BeforelineApp {
     }
 
     fn change_list(&mut self, ui: &mut egui::Ui) {
+        let key = (self.query.trim().to_lowercase(), self.change_filter);
+        if self.row_filter.as_ref() != Some(&key) {
+            let (query, kind) = &key;
+            self.visible_changes = self
+                .changes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, change)| {
+                    let matches = kind.is_none_or(|kind| kind == change.kind)
+                        && (query.is_empty()
+                            || change.path.to_lowercase().contains(query)
+                            || change
+                                .before_path
+                                .as_ref()
+                                .is_some_and(|path| path.to_lowercase().contains(query)));
+                    matches.then_some(index)
+                })
+                .collect();
+            self.row_filter = Some(key);
+        }
         egui::Frame::new()
-            .fill(PANEL)
+            .fill(Color32::from_rgba_unmultiplied(18, 16, 35, 174))
             .stroke(Stroke::new(1.0, EDGE))
             .corner_radius(8.0)
-            .inner_margin(egui::Margin::symmetric(5, 4))
+            .inner_margin(egui::Margin::symmetric(7, 6))
             .show(ui, |ui| {
+                ui.set_min_height(ui.available_height());
+                if self.visible_changes.is_empty() {
+                    ui.add_space(12.0);
+                    let message = if self.busy_action == Some("Opening checkpoints") {
+                        "Loading the comparison…"
+                    } else if self.after_snapshot.is_none() {
+                        "Choose two checkpoints to see what changed."
+                    } else if self.changes.is_empty() {
+                        "No file changes between these checkpoints."
+                    } else {
+                        "No file paths match this filter."
+                    };
+                    ui.label(RichText::new(message).size(12.0).color(SOFT));
+                    return;
+                }
+                let mut selected = None;
+                let row_height = 37.0;
                 egui::ScrollArea::vertical()
                     .id_salt("change_rows")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.busy_action == Some("Opening checkpoints") {
-                            ui.add_space(16.0);
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(RichText::new("Loading the comparison…").color(SOFT));
-                            });
-                            return;
-                        }
-                        if self.changes.is_empty() {
-                            let text = if self.after_snapshot.is_some() {
-                                "These checkpoints match. No file changes were recorded."
-                            } else {
-                                "Choose two checkpoints to see what changed."
-                            };
-                            ui.add_space(16.0);
-                            ui.label(RichText::new(text).size(12.0).color(SOFT));
-                            return;
-                        }
-                        let query = self.query.trim().to_lowercase();
-                        let mut selected = None;
-                        let matches = self.changes.iter().enumerate().filter(|(_, change)| {
-                            self.change_filter.is_none_or(|kind| kind == change.kind)
-                                && (query.is_empty()
-                                    || change.path.to_lowercase().contains(&query)
-                                    || change
-                                        .before_path
-                                        .as_deref()
-                                        .is_some_and(|path| path.to_lowercase().contains(&query)))
-                        });
-                        let mut visible = 0usize;
-                        for (index, change) in matches {
-                            visible += 1;
+                    .show_rows(ui, row_height, self.visible_changes.len(), |ui, range| {
+                        for row in range {
+                            let index = self.visible_changes[row];
+                            let change = &self.changes[index];
                             let (color, label) = change_tone(&change.kind);
                             let active = self.selected_change == Some(index);
-                            let response = egui::Frame::new()
-                                .fill(if active { PANEL_HI } else { PANEL })
-                                .corner_radius(5.0)
-                                .inner_margin(egui::Margin::symmetric(8, 7))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.add_sized(
-                                            [76.0, 18.0],
-                                            egui::Label::new(
-                                                RichText::new(label.to_uppercase())
-                                                    .monospace()
-                                                    .size(9.0)
-                                                    .color(color),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.vertical(|ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&change.path)
-                                                        .size(11.5)
-                                                        .color(PAPER),
-                                                )
-                                                .truncate(),
-                                            );
-                                            if let Some(old_path) = change
-                                                .before_path
-                                                .as_deref()
-                                                .filter(|path| *path != change.path)
-                                            {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(format!("from {old_path}"))
-                                                            .size(9.5)
-                                                            .color(SOFT),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                            }
-                                        });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let size = change
-                                                    .after
-                                                    .as_ref()
-                                                    .or(change.before.as_ref())
-                                                    .map(|record| format_bytes(record.bytes))
-                                                    .unwrap_or_default();
-                                                ui.label(
-                                                    RichText::new(size)
-                                                        .monospace()
-                                                        .size(9.5)
-                                                        .color(SOFT),
-                                                );
-                                            },
-                                        );
-                                    });
-                                });
-                            let interact = ui.interact(
-                                response.response.rect,
+                            let (rect, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), row_height),
+                                Sense::hover(),
+                            );
+                            let response = ui.interact(
+                                rect,
                                 ui.id().with(("change_row", index)),
                                 Sense::click(),
                             );
-                            if interact.clicked() {
-                                selected = Some(index);
-                            }
-                            if interact.hovered() {
-                                ui.painter().rect_stroke(
-                                    response.response.rect,
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    true,
+                                    active,
+                                    &change.path,
+                                )
+                            });
+                            let background = if active {
+                                Color32::from_rgb(54, 43, 85)
+                            } else if response.hovered() {
+                                PANEL_HI
+                            } else {
+                                Color32::from_rgba_unmultiplied(
+                                    25,
+                                    21,
+                                    45,
+                                    if row % 2 == 0 { 155 } else { 93 },
+                                )
+                            };
+                            let painter = ui.painter();
+                            painter.rect_filled(rect, 5.0, background);
+                            if active || response.has_focus() {
+                                painter.rect_stroke(
+                                    rect,
                                     5.0,
-                                    Stroke::new(1.0, EDGE),
+                                    Stroke::new(1.0, VIOLET),
                                     StrokeKind::Inside,
                                 );
                             }
-                        }
-                        if visible == 0 {
-                            ui.add_space(12.0);
-                            ui.label(
-                                RichText::new("No file paths match this search.")
-                                    .size(11.0)
-                                    .color(SOFT),
+                            let baseline = egui::pos2(rect.left() + 12.0, rect.center().y);
+                            painter.text(
+                                baseline,
+                                egui::Align2::LEFT_CENTER,
+                                label.to_uppercase(),
+                                egui::FontId::monospace(9.5),
+                                color,
                             );
-                        }
-                        if let Some(index) = selected {
-                            self.selected_change = Some(index);
-                            self.request_preview();
+                            let name_left = rect.left() + 91.0;
+                            let name_right = (rect.right() - 76.0).max(name_left + 1.0);
+                            let clip = egui::Rect::from_min_max(
+                                egui::pos2(name_left, rect.top()),
+                                egui::pos2(name_right, rect.bottom()),
+                            );
+                            let name_painter = painter.with_clip_rect(clip);
+                            if let Some(old_path) = &change.before_path {
+                                name_painter.text(
+                                    egui::pos2(name_left, rect.top() + 4.0),
+                                    egui::Align2::LEFT_TOP,
+                                    &change.path,
+                                    egui::FontId::proportional(12.0),
+                                    PAPER,
+                                );
+                                name_painter.text(
+                                    egui::pos2(name_left, rect.top() + 20.0),
+                                    egui::Align2::LEFT_TOP,
+                                    format!("from {old_path}"),
+                                    egui::FontId::proportional(10.5),
+                                    SOFT,
+                                );
+                            } else {
+                                name_painter.text(
+                                    egui::pos2(name_left, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    &change.path,
+                                    egui::FontId::proportional(12.0),
+                                    PAPER,
+                                );
+                            }
+                            if let Some(record) = change.after.as_ref().or(change.before.as_ref()) {
+                                painter.text(
+                                    egui::pos2(rect.right() - 10.0, rect.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    format_bytes(record.bytes),
+                                    egui::FontId::monospace(9.5),
+                                    SOFT,
+                                );
+                            }
+                            if response.clicked() {
+                                selected = Some(index);
+                            }
+                            if response.hovered() {
+                                response.on_hover_text(&change.path);
+                            }
                         }
                     });
+                if let Some(index) = selected {
+                    self.selected_change = Some(index);
+                    self.assistant_visible = false;
+                    self.request_preview();
+                }
             });
     }
 
@@ -1682,13 +2035,23 @@ impl eframe::App for BeforelineApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_worker_events();
         self.poll_monitor();
+        if context.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.assistant_visible = true;
+            self.assistant_focus = true;
+        }
+        if self.motion && self.capture.is_none() && context.input(|input| input.focused) {
+            self.phase = context.input(|input| input.time) as f32;
+            context.request_repaint_after(Duration::from_millis(45));
+        }
         self.header(context);
         self.timeline_panel(context);
         self.inspector_panel(context);
         self.main_panel(context);
         self.receive_capture(context);
-        if self.capture.is_some() {
+        if self.capture.is_some() || self.pending_workers > 0 {
             context.request_repaint_after(Duration::from_millis(25));
+        } else if self.monitor.is_some() {
+            context.request_repaint_after(Duration::from_millis(250));
         }
     }
 }
@@ -1713,16 +2076,16 @@ fn style() -> egui::Style {
     style.visuals.extreme_bg_color = INK;
     style.visuals.faint_bg_color = PANEL;
     style.visuals.override_text_color = Some(PAPER);
-    style.visuals.selection.bg_fill = Color32::from_rgb(49, 68, 89);
+    style.visuals.selection.bg_fill = Color32::from_rgb(54, 43, 85);
     style.visuals.selection.stroke = Stroke::new(1.0, TEAL);
     style.visuals.widgets.noninteractive.bg_fill = PANEL;
     style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, EDGE);
-    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(27, 39, 55);
+    style.visuals.widgets.inactive.weak_bg_fill = PANEL_HI;
     style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, EDGE);
-    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(44, 60, 80);
-    style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(51, 71, 95);
+    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(49, 40, 78);
+    style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(64, 48, 101);
     style.spacing.item_spacing = vec2(8.0, 7.0);
-    style.spacing.button_padding = vec2(10.0, 5.0);
+    style.spacing.button_padding = vec2(12.0, 6.0);
     style
 }
 

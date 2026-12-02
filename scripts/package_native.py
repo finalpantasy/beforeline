@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tarfile
 import tomllib
+from dependency_notices import write_notices
 
 
 def checked_run(*command):
@@ -21,20 +22,37 @@ def mac_bundle(package, executable, version):
     bundle = package / "Beforeline.app"
     contents = bundle / "Contents"
     (contents / "MacOS").mkdir(parents=True)
+    (contents / "Resources").mkdir()
     shutil.copy2(executable, contents / "MacOS/beforeline")
     metadata = {
         "CFBundleExecutable": "beforeline",
         "CFBundleIdentifier": "io.github.finalpantasy.beforeline",
         "CFBundleName": "Beforeline",
         "CFBundlePackageType": "APPL",
+        "CFBundleIconFile": "Beforeline.icns",
         "CFBundleShortVersionString": version,
         "CFBundleVersion": version,
+        "LSMinimumSystemVersion": "13.0",
         "LSApplicationCategoryType": "public.app-category.utilities",
         "NSHighResolutionCapable": True,
     }
     with (contents / "Info.plist").open("wb") as stream:
         plistlib.dump(metadata, stream)
+    build_mac_icon(package / "docs/app-icon.png", contents / "Resources/Beforeline.icns")
     checked_run("codesign", "--force", "--sign", "-", bundle)
+
+
+def build_mac_icon(source, destination):
+    with TemporaryDirectory() as scratch:
+        iconset = Path(scratch) / "Beforeline.iconset"
+        iconset.mkdir()
+        for size in (16, 32, 128, 256, 512):
+            for scale in (1, 2):
+                suffix = "@2x" if scale == 2 else ""
+                output = iconset / f"icon_{size}x{size}{suffix}.png"
+                pixels = str(size * scale)
+                checked_run("sips", "--resampleHeightWidth", pixels, pixels, source, "--out", output)
+        checked_run("iconutil", "--convert", "icns", iconset, "--output", destination)
 
 
 def main():
@@ -59,10 +77,12 @@ def main():
     with TemporaryDirectory() as scratch:
         package = Path(scratch) / "Beforeline"
         package.mkdir()
-        for document in ("README.md", "LICENSE", "docs/beforeline.png"):
+        for document in ("README.md", "LICENSE", "docs/beforeline.png", "docs/inspector.png", "assets/SpaceGrotesk-OFL.txt"):
             destination = package / document
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(root / document, destination)
+        shutil.copy2(root / "assets/beforeline-icon.png", package / "docs/app-icon.png")
+        write_notices(root, package / "THIRD-PARTY-NOTICES.txt")
         if platform == "macOS":
             mac_bundle(package, args.exe, version)
             checked_run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", package, archive)
